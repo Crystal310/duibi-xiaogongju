@@ -165,6 +165,7 @@ input[type=file]{display:none;}
         <button class="tab" data-target="p2" id="tabP2" disabled>② 逐条评测</button>
         <button class="tab" data-target="p3" id="tabP3" disabled>③ 结果汇总</button>
       </div>
+      <span id="saveStatus" role="status" aria-live="polite" style="font-size:12px;color:var(--muted)"></span>
       <button class="btn btn-ghost btn-sm" id="btnResetAll">清除数据，重新上传</button>
     </div>
   </div>
@@ -308,13 +309,22 @@ async function dbPutAll(items){
     tx.onerror = () => reject(tx.error);
   });
 }
-async function dbPut(item){
+let dbWrites = Promise.resolve();
+function queueDBWrite(operation){
+  const result = dbWrites.then(operation);
+  dbWrites = result.catch(() => {});
+  return result;
+}
+function dbPut(item){
+  return queueDBWrite(async () => {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('items', 'readwrite');
     tx.objectStore('items').put(item);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('保存事务中止'));
+  });
   });
 }
 async function dbGetAll(){
@@ -326,13 +336,16 @@ async function dbGetAll(){
     req.onerror = () => reject(req.error);
   });
 }
-async function dbClearAll(){
+function dbClearAll(){
+  return queueDBWrite(async () => {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('items', 'readwrite');
     tx.objectStore('items').clear();
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('清除事务中止'));
+  });
   });
 }
 
@@ -503,6 +516,11 @@ function renderUploadZones(){
 
 // 每个卡片的动态区域缓存，避免重新输入名字时打断输入焦点
 const zoneEls = new Map();
+const thumbUrls = new Map();
+function clearThumbUrls(zoneId){
+  (thumbUrls.get(zoneId) || []).forEach(url => URL.revokeObjectURL(url));
+  thumbUrls.delete(zoneId);
+}
 function updateZoneProgress(zoneId, els){ zoneEls.set(zoneId, els); renderZoneProgress(zoneId); }
 function renderZoneProgress(zoneId){
   const els = zoneEls.get(zoneId);
@@ -512,10 +530,14 @@ function renderZoneProgress(zoneId){
   const pct = Math.round(arr.length / MAX_FILES * 100);
   els.pctSpan.textContent = pct + '%';
   els.barFill.style.width = pct + '%';
+  clearThumbUrls(zoneId);
   els.thumbs.innerHTML = '';
+  const urls = [];
+  thumbUrls.set(zoneId, urls);
   arr.slice(-12).forEach(f => {
     const img = document.createElement('img');
     img.src = URL.createObjectURL(f);
+    urls.push(img.src);
     els.thumbs.appendChild(img);
   });
 }
@@ -533,6 +555,7 @@ function removeZone(zoneId){
   state.zones = state.zones.filter(z => z.id !== zoneId);
   delete state.pending[zoneId];
   zoneEls.delete(zoneId);
+  clearThumbUrls(zoneId);
   saveZones();
   renderUploadZones();
 }
@@ -559,13 +582,13 @@ function renderMatchPreview(){
     return;
   }
   const keysByZone = {};
-  state.zones.forEach(z => { keysByZone[z.id] = computeKeys(state.pending[z.id] || []); });
+  state.zones.forEach(z => { keysByZone[z.id] = new Set(computeKeys(state.pending[z.id] || [])); });
   const allKeys = new Set();
   state.zones.forEach(z => keysByZone[z.id].forEach(k => allKeys.add(k)));
   let full = 0, partial = 0;
   const zoneCount = state.zones.length;
   allKeys.forEach(k => {
-    const hits = state.zones.filter(z => keysByZone[z.id].includes(k)).length;
+    const hits = state.zones.filter(z => keysByZone[z.id].has(k)).length;
     if(hits === zoneCount) full++; else partial++;
   });
   note.innerHTML = `按文件名配对预览：<b>${full}</b> 组齐全 · <b>${partial}</b> 组缺图`;
@@ -573,37 +596,91 @@ function renderMatchPreview(){
 
 document.getElementById('btnPair').addEventListener('click', doPairing);
 
+let saveGeneration = 0;
+let saving = false;
+let unsaved = false;
+function setSaveStatus(text){ document.getElementById('saveStatus').textContent = text; }
+window.addEventListener('beforeunload', e => {
+  if(saving || unsaved){ e.preventDefault(); e.returnValue = ''; }
+});
+function releaseItems(items){
+  items.forEach(it => Object.values(it.values).forEach(v => { if(v && v.url) URL.revokeObjectURL(v.url); }));
+}
+
 async function doPairing(){
   const total = state.zones.reduce((s, z) => s + (state.pending[z.id] || []).length, 0);
   if(total === 0){ alert('请先至少上传一张图片'); return; }
-  showOverlay('正在压缩并配对图片…');
-
-  const keysByZone = {};
-  state.zones.forEach(z => { keysByZone[z.id] = computeKeys(state.pending[z.id] || []); });
-
-  const itemMap = new Map(); // key -> {values:{zoneId:{...}}}
+  const generation = ++saveGeneration;
+  const button = document.getElementById('btnPair');
+  button.disabled = true;
+  const itemMap = new Map();
   for(const zone of state.zones){
     const files = state.pending[zone.id] || [];
-    const keys = keysByZone[zone.id];
-    for(let i = 0; i < files.length; i++){
+    const keys = computeKeys(files);
+    files.forEach((file, i) => {
       const key = keys[i];
-      if(!itemMap.has(key)) itemMap.set(key, { key, values: {} });
-      const { blob, width, height } = await compressImage(files[i]);
-      itemMap.get(key).values[zone.id] = { name: files[i].name, blob, w: width, h: height };
-    }
+      if(!itemMap.has(key)) itemMap.set(key, { key, values: {}, tag: null, note: '' });
+      itemMap.get(key).values[zone.id] = { name: file.name, blob: file };
+    });
   }
-
-  const items = Array.from(itemMap.values())
-    .sort((a, b) => collator.compare(a.key, b.key))
-    .map(it => ({ key: it.key, values: it.values, tag: null, note: '' }));
-
-  await dbPutAll(items);
+  const items = Array.from(itemMap.values()).sort((a, b) => collator.compare(a.key, b.key));
+  // 立即展示原图；压缩和持久化放到后台逐组进行。
+  saving = true;
+  unsaved = false;
+  clearTimeout(noteTimer);
+  // Queue the clear before any edits to the new dataset can be saved.
+  const cleared = dbClearAll();
+  setSaveStatus('正在准备本地保存…');
+  releaseItems(state.items);
   hydrateItems(items);
-  hideOverlay();
-
   document.getElementById('tabP2').disabled = false;
   document.getElementById('tabP3').disabled = false;
   switchTab('p2');
+  button.disabled = false;
+  if(saving) saveItemsInBackground(items, generation, cleared);
+}
+
+async function saveItemsInBackground(items, generation, cleared){
+  let failedImages = 0;
+  try{
+    await cleared;
+    // Give the browser a chance to paint the preview before decoding images.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    for(let i = 0; i < items.length; i++){
+      if(generation !== saveGeneration) return;
+      const item = items[i];
+      for(const entry of Object.values(item.values)){
+        try{
+          const result = await compressImage(entry.blob);
+          if(!result.blob) throw new Error('图片压缩失败');
+          if(generation !== saveGeneration) return;
+          entry.blob = result.blob;
+          entry.w = result.width;
+          entry.h = result.height;
+        }catch(err){
+          failedImages++;
+          console.warn('图片压缩失败，保留原图', entry.name, err);
+        }
+      }
+      if(generation !== saveGeneration) return;
+      // 每次读取最新标记和备注，避免后台保存覆盖用户的操作。
+      await dbPut(sanitizeForDB(item));
+      setSaveStatus(`后台保存 ${i + 1} / ${items.length} 组`);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    if(generation === saveGeneration){
+      saving = false;
+      unsaved = false;
+      setSaveStatus(failedImages ? `已保存；${failedImages} 张压缩失败，已保留原图` : '已保存到本地');
+    }
+  }catch(err){
+    if(generation !== saveGeneration) return;
+    console.error('后台保存失败', err);
+    saving = false;
+    unsaved = true;
+    setSaveStatus('本地保存失败，预览仍可用；刷新后数据可能不完整');
+    alert('图片预览仍可使用，但本地保存失败，刷新后数据可能不完整。请检查浏览器存储空间或导出结果。');
+  }
 }
 
 function hydrateItems(items){
@@ -632,7 +709,13 @@ function switchTab(id){
 
 document.getElementById('btnResetAll').addEventListener('click', async () => {
   if(!confirm('确定要清除所有已上传的图片和标记数据吗？此操作不可撤销，卡片名称等设置会保留。')) return;
+  ++saveGeneration;
+  clearTimeout(noteTimer);
+  saving = false;
+  unsaved = false;
+  setSaveStatus('');
   await dbClearAll();
+  releaseItems(state.items);
   state.items = [];
   state.curIndex = 0;
   state.filter = 'all';
@@ -707,7 +790,7 @@ document.getElementById('curNote').addEventListener('input', e => {
   if(!it) return;
   it.note = e.target.value;
   clearTimeout(noteTimer);
-  noteTimer = setTimeout(() => dbPut(sanitizeForDB(it)), 400);
+  noteTimer = setTimeout(() => { if(state.items.includes(it)) dbPut(sanitizeForDB(it)); }, 400);
 });
 
 document.getElementById('navPrev').addEventListener('click', () => { if(state.curIndex > 0){ state.curIndex--; renderCurrent(); } });
@@ -736,7 +819,7 @@ function renderSideList(){
     const row = document.createElement('div');
     row.className = 'side-item' + (idx === state.curIndex ? ' current' : '');
     const thumb = firstThumb(it);
-    row.innerHTML = `<img class="sw" src="${thumb ? thumb.url : ''}"><span class="nm">${escapeHtml(it.key)}</span><span class="dot ${it.tag || 'none'}"></span>`;
+    row.innerHTML = `<img class="sw" loading="lazy" src="${thumb ? thumb.url : ''}"><span class="nm">${escapeHtml(it.key)}</span><span class="dot ${it.tag || 'none'}"></span>`;
     row.addEventListener('click', () => { state.curIndex = idx; renderCurrent(); });
     list.appendChild(row);
   });
@@ -834,7 +917,7 @@ function createResultCard(it, draggable){
   noteBox.addEventListener('input', () => {
     it.note = noteBox.value;
     clearTimeout(noteBoxTimer);
-    noteBoxTimer = setTimeout(() => dbPut(sanitizeForDB(it)), 400);
+    noteBoxTimer = setTimeout(() => { if(state.items.includes(it)) dbPut(sanitizeForDB(it)); }, 400);
   });
 
   card.appendChild(row);
@@ -1354,7 +1437,7 @@ updateClusterBtnLabel();
 (async function init(){
   try{
     const items = await dbGetAll();
-    if(items.length){
+    if(items.length && !state.items.length && !saving){
       items.sort((a, b) => collator.compare(a.key, b.key));
       hydrateItems(items);
       document.getElementById('tabP2').disabled = false;
